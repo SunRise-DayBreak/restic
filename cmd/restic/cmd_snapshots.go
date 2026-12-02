@@ -59,6 +59,7 @@ type SnapshotOptions struct {
 	last    bool // Deprecated in favour of Latest.
 	Latest  int
 	GroupBy data.SnapshotGroupByOptions
+	Reverse bool
 }
 
 func (opts *SnapshotOptions) AddFlags(f *pflag.FlagSet) {
@@ -72,6 +73,7 @@ func (opts *SnapshotOptions) AddFlags(f *pflag.FlagSet) {
 	}
 	f.IntVar(&opts.Latest, "latest", 0, "only show the last `n` snapshots for each host and path")
 	f.VarP(&opts.GroupBy, "group-by", "g", "`group` snapshots by host, paths and/or tags, separated by comma")
+	f.BoolVar(&opts.Reverse, "reverse", false, "reverse sort order of snapshots, newest first")
 }
 
 func (opts *SnapshotOptions) Finalize() error {
@@ -90,12 +92,17 @@ func runSnapshots(ctx context.Context, opts SnapshotOptions, gopts global.Option
 	defer unlock()
 
 	var snapshots data.Snapshots
-	for sn := range FindFilteredSnapshots(ctx, repo, repo, &opts.SnapshotFilter, args, printer) {
+	err = opts.SnapshotFilter.FindAll(ctx, repo, repo, args, func(_ string, sn *data.Snapshot, err error) error {
+		if err != nil {
+			return err
+		}
 		snapshots = append(snapshots, sn)
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
+
 	snapshotGroups, grouped, err := data.GroupSnapshots(snapshots, opts.GroupBy)
 	if err != nil {
 		return err
@@ -113,7 +120,11 @@ func runSnapshots(ctx context.Context, opts SnapshotOptions, gopts global.Option
 				list = filterLatestSnapshots(list, opts.Latest)
 			}
 		}
-		sort.Sort(sort.Reverse(list))
+		if opts.Reverse {
+			sort.Stable(list)
+		} else {
+			sort.Stable(sort.Reverse(list))
+		}
 		snapshotGroups[k] = list
 	}
 
@@ -136,7 +147,7 @@ func runSnapshots(ctx context.Context, opts SnapshotOptions, gopts global.Option
 				return err
 			}
 		}
-		err := PrintSnapshots(gopts.Term.OutputWriter(), list, nil, opts.Compact)
+		err := printSnapshotsTable(gopts.Term.OutputWriter(), list, nil, opts.Compact)
 		if err != nil {
 			return err
 		}
@@ -194,8 +205,9 @@ func filterLatestSnapshotsInGroup(list data.Snapshots, limit int) data.Snapshots
 	return list[:min(limit, len(list))]
 }
 
-// PrintSnapshots prints a text table of the snapshots in list to stdout.
-func PrintSnapshots(stdout io.Writer, list data.Snapshots, reasons []data.KeepReason, compact bool) error {
+// printSnapshotsTable prints a text table of the snapshots in list to stdout,
+// in the order the list is given. The caller is responsible for sorting it beforehand.
+func printSnapshotsTable(stdout io.Writer, list data.Snapshots, reasons []data.KeepReason, compact bool) error {
 	// keep the reasons a snasphot is being kept in a map, so that it doesn't
 	// get lost when the list of snapshots is sorted
 	keepReasons := make(map[restic.ID]data.KeepReason, len(reasons))
@@ -210,11 +222,6 @@ func PrintSnapshots(stdout io.Writer, list data.Snapshots, reasons []data.KeepRe
 	for _, sn := range list {
 		hasSize = hasSize || (sn.Summary != nil)
 	}
-
-	// always sort the snapshots so that the newer ones are listed last
-	sort.SliceStable(list, func(i, j int) bool {
-		return list[i].Time.Before(list[j].Time)
-	})
 
 	// Determine the max widths for host and tag.
 	maxHost, maxTag := 10, 6
@@ -268,9 +275,9 @@ func PrintSnapshots(stdout io.Writer, list data.Snapshots, reasons []data.KeepRe
 		data := snapshot{
 			ID:        sn.ID().Str(),
 			Timestamp: sn.Time.Local().Format(global.TimeFormat),
-			Hostname:  sn.Hostname,
-			Tags:      sn.Tags,
-			Paths:     sn.Paths,
+			Hostname:  ui.Quote(sn.Hostname),
+			Tags:      ui.QuoteSlice(sn.Tags),
+			Paths:     ui.QuoteSlice(sn.Paths),
 		}
 
 		if len(reasons) > 0 {
@@ -337,13 +344,13 @@ func PrintSnapshotGroupHeader(stdout io.Writer, groupKeyJSON string) error {
 	header := "snapshots"
 	var infoStrings []string
 	if key.Hostname != "" {
-		infoStrings = append(infoStrings, "host ["+key.Hostname+"]")
+		infoStrings = append(infoStrings, "host ["+ui.Quote(key.Hostname)+"]")
 	}
 	if key.Tags != nil {
-		infoStrings = append(infoStrings, "tags ["+strings.Join(key.Tags, ", ")+"]")
+		infoStrings = append(infoStrings, "tags ["+strings.Join(ui.QuoteSlice(key.Tags), ", ")+"]")
 	}
 	if key.Paths != nil {
-		infoStrings = append(infoStrings, "paths ["+strings.Join(key.Paths, ", ")+"]")
+		infoStrings = append(infoStrings, "paths ["+strings.Join(ui.QuoteSlice(key.Paths), ", ")+"]")
 	}
 	if infoStrings != nil {
 		header += " for (" + strings.Join(infoStrings, ", ") + ")"
@@ -368,6 +375,7 @@ type SnapshotGroup struct {
 }
 
 // printSnapshotGroupJSON writes the JSON representation of list to stdout.
+// The snapshots in snGroups are expected to already be sorted; the order is preserved as-is.
 func printSnapshotGroupJSON(stdout io.Writer, snGroups map[string]data.Snapshots, grouped bool) error {
 	if grouped {
 		snapshotGroups := []SnapshotGroup{}

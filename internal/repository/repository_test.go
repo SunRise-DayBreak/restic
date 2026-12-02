@@ -8,6 +8,7 @@ import (
 	"io"
 	"math/rand"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -391,7 +392,7 @@ func TestRepositoryLoadUnpackedRetryBroken(t *testing.T) {
 func saveRandomDataBlobs(t testing.TB, repo restic.Repository, num int, sizeMax int) {
 	rnd := rand.New(rand.NewSource(time.Now().UnixNano()))
 	rtest.OK(t, repo.WithBlobUploader(context.TODO(), func(ctx context.Context, uploader restic.BlobSaverWithAsync) error {
-		for i := 0; i < num; i++ {
+		for range num {
 			size := rnd.Int() % sizeMax
 
 			buf := make([]byte, size)
@@ -413,7 +414,7 @@ func testRepositoryIncrementalIndex(t *testing.T, version uint) {
 	repo, _, _ := repository.TestRepositoryWithVersion(t, version)
 
 	// add a few rounds of packs
-	for j := 0; j < 5; j++ {
+	for range 5 {
 		// add some packs and write index
 		saveRandomDataBlobs(t, repo, 20, 1<<15)
 	}
@@ -515,6 +516,35 @@ func TestNoDoubleInit(t *testing.T) {
 	rtest.Assert(t, strings.Contains(err.Error(), "repository already contains snapshots"), "expected already contains snapshots error, got %q", err)
 }
 
+// saveOrderBackend records the types of files in the order they were saved.
+type saveOrderBackend struct {
+	backend.Backend
+	order []backend.FileType
+}
+
+func (be *saveOrderBackend) Save(ctx context.Context, h backend.Handle, rd backend.RewindReader) error {
+	be.order = append(be.order, h.Type)
+	return be.Backend.Save(ctx, h, rd)
+}
+
+// TestInitSavesConfigBeforeKey makes sure that Init uploads the config file
+// before the key file, such that a failed config write also prevents the key
+// file upload.
+func TestInitSavesConfigBeforeKey(t *testing.T) {
+	be := &saveOrderBackend{Backend: mem.New()}
+	repo, err := repository.New(be, repository.Options{})
+	rtest.OK(t, err)
+
+	rtest.OK(t, repo.Init(context.TODO(), restic.StableRepoVersion, rtest.TestPassword, nil))
+
+	keyIdx := slices.Index(be.order, backend.KeyFile)
+	configIdx := slices.Index(be.order, backend.ConfigFile)
+
+	rtest.Assert(t, keyIdx != -1, "key file was never saved")
+	rtest.Assert(t, configIdx != -1, "config file was never saved")
+	rtest.Assert(t, configIdx < keyIdx, "expected config file (index %d) to be saved before key file (index %d)", configIdx, keyIdx)
+}
+
 func TestSaveBlobAsync(t *testing.T) {
 	repo, _, _ := repository.TestRepositoryWithVersion(t, 2)
 	ctx := context.Background()
@@ -532,10 +562,10 @@ func TestSaveBlobAsync(t *testing.T) {
 	err := repo.WithBlobUploader(ctx, func(ctx context.Context, uploader restic.BlobSaverWithAsync) error {
 		var wg sync.WaitGroup
 		wg.Add(numCalls)
-		for i := 0; i < numCalls; i++ {
+		for i := range numCalls {
 			// Use unique data for each call
-			testData := []byte(fmt.Sprintf("test blob data %d", i))
-			uploader.SaveBlobAsync(ctx, restic.DataBlob, testData, restic.ID{}, false,
+			testData := fmt.Appendf(nil, "test blob data %d", i)
+			uploader.SaveBlobAsync(ctx, restic.DataBlob, restic.NewBuffer(testData), restic.ID{}, false,
 				func(newID restic.ID, known bool, size int, err error) {
 					defer wg.Done()
 					resultsMutex.Lock()
@@ -549,7 +579,7 @@ func TestSaveBlobAsync(t *testing.T) {
 	rtest.OK(t, err)
 
 	for i, result := range results {
-		testData := []byte(fmt.Sprintf("test blob data %d", i))
+		testData := fmt.Appendf(nil, "test blob data %d", i)
 		expectedID := restic.Hash(testData)
 		rtest.Assert(t, result.err == nil, "result %d: unexpected error %v", i, result.err)
 		rtest.Assert(t, result.id.Equal(expectedID), "result %d: expected ID %v, got %v", i, expectedID, result.id)
@@ -566,7 +596,7 @@ func TestSaveBlobAsyncErrorHandling(t *testing.T) {
 	err := repo.WithBlobUploader(ctx, func(ctx context.Context, uploader restic.BlobSaverWithAsync) error {
 		cancel()
 		// Callback must be called even if the context is canceled
-		uploader.SaveBlobAsync(ctx, restic.DataBlob, []byte("test blob data"), restic.ID{}, false,
+		uploader.SaveBlobAsync(ctx, restic.DataBlob, restic.NewBuffer([]byte("test blob data")), restic.ID{}, false,
 			func(newID restic.ID, known bool, size int, err error) {
 				callbackCalled.Store(true)
 			})

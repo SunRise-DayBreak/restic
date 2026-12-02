@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -39,6 +40,28 @@ func TestReadRepo(t *testing.T) {
 	_, err = readRepo(gopts3)
 	if err == nil {
 		t.Fatal("must not read repository path from invalid file path")
+	}
+}
+
+func TestReadRepoEmptyFile(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		content string
+	}{
+		{"empty", ""},
+		{"newline", "\n"},
+		{"whitespace", " \t\r\n"},
+		{"utf8-bom", "\xef\xbb\xbf"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filename := filepath.Join(t.TempDir(), "repository")
+			rtest.OK(t, os.WriteFile(filename, []byte(tc.content), 0600))
+
+			repo, err := readRepo(Options{RepositoryFile: filename})
+			rtest.Assert(t, errors.IsFatal(err), "expected fatal error for empty repository file, got %v", err)
+			rtest.Equals(t, "", repo)
+			rtest.Assert(t, strings.Contains(err.Error(), strconv.Quote(filename)), "error should identify repository file, got %v", err)
+		})
 	}
 }
 

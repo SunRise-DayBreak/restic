@@ -8,18 +8,22 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"regexp"
 	"runtime"
 	godebug "runtime/debug"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"go.uber.org/automaxprocs/maxprocs"
 
 	"github.com/restic/restic/internal/backend/all"
+	"github.com/restic/restic/internal/backend/location"
 	"github.com/restic/restic/internal/debug"
 	"github.com/restic/restic/internal/errors"
 	"github.com/restic/restic/internal/feature"
 	"github.com/restic/restic/internal/global"
 	"github.com/restic/restic/internal/repository"
+	"github.com/restic/restic/internal/ui"
 	"github.com/restic/restic/internal/ui/termstatus"
 )
 
@@ -37,12 +41,12 @@ func newRootCommand(globalOptions *global.Options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "restic",
 		Short: "Backup and restore files",
-		Long: `
+		Long: fmt.Sprintf(`
 restic is a backup program which allows saving multiple revisions of files and
 directories in an encrypted repository stored on different backends.
 
-The full documentation can be found at https://restic.readthedocs.io/ .
-`,
+The full documentation can be found at %s.
+`, docsURL(global.Version)),
 		SilenceErrors:     true,
 		SilenceUsage:      true,
 		DisableAutoGenTag: true,
@@ -133,6 +137,24 @@ func tweakGoGC() {
 	}
 }
 
+func docsURL(version string) string {
+	baseURL := "https://restic.readthedocs.io/en/"
+
+	if version == "" || version == "unknown" {
+		return baseURL + "latest"
+	}
+
+	if strings.Contains(version, "dev") || strings.Contains(version, "compiled") {
+		return baseURL + "latest"
+	}
+
+	if matches := regexp.MustCompile(`^(\d+\.\d+\.\d+)`).FindStringSubmatch(version); len(matches) == 2 {
+		return fmt.Sprintf(baseURL+"v%s", matches[1])
+	}
+
+	return baseURL + "latest"
+}
+
 func printExitError(globalOptions global.Options, code int, message string) {
 	if globalOptions.JSON {
 		type jsonExitError struct {
@@ -147,16 +169,33 @@ func printExitError(globalOptions global.Options, code int, message string) {
 			Message:     message,
 		}
 
-		err := json.NewEncoder(os.Stderr).Encode(jsonS)
+		b, err := json.Marshal(jsonS)
 		if err != nil {
 			// ignore error as there's no good way to handle it
 			_, _ = fmt.Fprintf(os.Stderr, "JSON encode failed: %v\n", err)
 			debug.Log("JSON encode failed: %v\n", err)
 			return
 		}
+		_, _ = fmt.Fprintf(os.Stderr, "%s\n", ui.EscapeControls(string(b)))
 	} else {
-		_, _ = fmt.Fprintf(os.Stderr, "%v\n", message)
+		_, _ = fmt.Fprintf(os.Stderr, "%s\n", ui.EscapeControls(message))
 	}
+}
+
+// redactLoggedArgs heuristically hides repository passwords from the debug log.
+func redactLoggedArgs(args []string, registry *location.Registry) []string {
+	redacted := make([]string, 0, len(args))
+	for _, arg := range args {
+		var cleaned string
+		if flag, value, ok := strings.Cut(arg, "="); ok && strings.HasPrefix(flag, "-") {
+			cleaned = flag + "=" + location.StripPassword(registry, value)
+		} else {
+			cleaned = location.StripPassword(registry, arg)
+		}
+
+		redacted = append(redacted, cleaned)
+	}
+	return redacted
 }
 
 func main() {
@@ -174,12 +213,13 @@ func main() {
 		Exit(1)
 	}
 
-	debug.Log("main %#v", os.Args)
+	backends := all.Backends()
+	debug.Log("main %#v", redactLoggedArgs(os.Args, backends))
 	debug.Log("restic %s compiled with %v on %v/%v",
 		global.Version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
 
 	globalOptions := global.Options{
-		Backends: all.Backends(),
+		Backends: backends,
 	}
 	func() {
 		term, cancel := termstatus.Setup(os.Stdin, os.Stdout, os.Stderr, globalOptions.Quiet)

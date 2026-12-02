@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -272,11 +273,15 @@ func listTreePacks(gopts global.Options, t *testing.T) restic.IDSet {
 
 		rtest.OK(t, r.LoadIndex(ctx, restic.NoopTerminalCounterFactory))
 		treePacks = restic.NewIDSet()
-		return r.ListBlobs(ctx, func(pb restic.PackBlob) {
+		for pb := range r.ListBlobs() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if pb.Handle().Type == restic.TreeBlob {
 				treePacks.Insert(pb.PackID())
 			}
-		})
+		}
+		return nil
 	})
 	rtest.OK(t, err)
 	return treePacks
@@ -321,11 +326,12 @@ func removePacksExcept(gopts global.Options, t testing.TB, keep restic.IDSet, re
 		rtest.OK(t, r.LoadIndex(ctx, restic.NoopTerminalCounterFactory))
 
 		treePacks := restic.NewIDSet()
-		rtest.OK(t, r.ListBlobs(ctx, func(pb restic.PackBlob) {
+		for pb := range r.ListBlobs() {
+			rtest.OK(t, ctx.Err())
 			if pb.Handle().Type == restic.TreeBlob {
 				treePacks.Insert(pb.PackID())
 			}
-		}))
+		}
 
 		// remove all packs containing data blobs
 		return r.List(ctx, restic.PackFile, func(id restic.ID, size int64) error {
@@ -339,13 +345,7 @@ func removePacksExcept(gopts global.Options, t testing.TB, keep restic.IDSet, re
 }
 
 func includes(haystack []string, needle string) bool {
-	for _, s := range haystack {
-		if s == needle {
-			return true
-		}
-	}
-
-	return false
+	return slices.Contains(haystack, needle)
 }
 
 func loadSnapshotMap(t testing.TB, gopts global.Options) map[string]struct{} {
@@ -421,6 +421,13 @@ func withCaptureStdout(t testing.TB, gopts global.Options, callback func(ctx con
 	buf := bytes.NewBuffer(nil)
 	err := withTermStatusRaw(os.Stdin, buf, &logOutputter{t: t}, gopts, callback)
 	return buf, err
+}
+
+func withCaptureStdoutStderr(t testing.TB, gopts global.Options, callback func(ctx context.Context, gopts global.Options) error) (*bytes.Buffer, *bytes.Buffer, error) {
+	bufStdout := bytes.NewBuffer(nil)
+	bufStderr := bytes.NewBuffer(nil)
+	err := withTermStatusRaw(os.Stdin, bufStdout, bufStderr, gopts, callback)
+	return bufStdout, bufStderr, err
 }
 
 func withTermStatus(t testing.TB, gopts global.Options, callback func(ctx context.Context, gopts global.Options) error) error {

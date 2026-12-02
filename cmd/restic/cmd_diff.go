@@ -84,7 +84,7 @@ type Comparer struct {
 	repo        restic.BlobLoader
 	opts        DiffOptions
 	printChange func(change *Change)
-	printError  func(string, ...interface{})
+	printError  func(string, ...any)
 }
 
 type Change struct {
@@ -95,6 +95,10 @@ type Change struct {
 
 func NewChange(path string, mode string) *Change {
 	return &Change{MessageType: "change", Path: path, Modifier: mode}
+}
+
+func printTextDiffChange(S func(string, ...any), change *Change) {
+	S("%-5s%v", change.Modifier, ui.Quote(change.Path))
 }
 
 // DiffStat collects stats for all types of items.
@@ -158,7 +162,7 @@ type DiffStatsContainer struct {
 }
 
 // updateBlobs updates the blob counters in the stats struct.
-func updateBlobs(repo restic.Loader, blobs restic.AssociatedBlobSet, stats *DiffStat, printError func(string, ...interface{})) {
+func updateBlobs(repo restic.Loader, blobs restic.AssociatedBlobSet, stats *DiffStat, printError func(string, ...any)) {
 	for h := range blobs.Keys() {
 		switch h.Type {
 		case restic.DataBlob:
@@ -412,7 +416,7 @@ func runDiff(ctx context.Context, opts DiffOptions, gopts global.Options, args [
 		opts:       opts,
 		printError: printer.E,
 		printChange: func(change *Change) {
-			printer.S("%-5s%v", change.Modifier, change.Path)
+			printTextDiffChange(printer.S, change)
 		},
 	}
 

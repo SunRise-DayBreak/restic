@@ -5,10 +5,13 @@ package fuse
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
+	"sort"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -69,8 +72,7 @@ func loadTree(t testing.TB, repo restic.Loader, id restic.ID) data.TreeNodeItera
 func TestFuseFile(t *testing.T) {
 	repo := repository.TestRepository(t)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	timestamp, err := time.Parse(time.RFC3339, "2017-01-24T10:42:56+01:00")
 	rtest.OK(t, err)
@@ -134,7 +136,7 @@ func TestFuseFile(t *testing.T) {
 	rtest.Equals(t, node.Size, attr.Size)
 	rtest.Equals(t, (node.Size/uint64(attr.BlockSize))+1, attr.Blocks)
 
-	for i := 0; i < 200; i++ {
+	for i := range 200 {
 		offset := rand.Intn(int(filesize))
 		length := rand.Intn(int(filesize)-offset) + 100
 
@@ -164,7 +166,7 @@ func TestFuseDir(t *testing.T) {
 	}
 	parentInode := inodeFromName(0, "parent")
 	inode := inodeFromName(1, "foo")
-	d, err := newDir(root, func() {}, inode, parentInode, node)
+	d, err := newDir(root, func() {}, inode, parentInode, node, "")
 	rtest.OK(t, err)
 
 	// don't open the directory as that would require setting up a proper tree blob
@@ -379,6 +381,54 @@ func TestLink(t *testing.T) {
 
 	err = lnk.Getxattr(context.TODO(), &fuse.GetxattrRequest{Name: "invalid"}, nil)
 	rtest.Assert(t, err != nil, "missing error on reading invalid xattr")
+}
+
+func TestFuseDirSkipsUnorderedNodes(t *testing.T) {
+	repo := repository.TestRepository(t)
+	ctx := t.Context()
+
+	var rootID restic.ID
+	rtest.OK(t, repo.WithBlobUploader(ctx, func(ctx context.Context, uploader restic.BlobSaverWithAsync) error {
+		rootID = data.TestSaveUnorderedSampleTree(t, ctx, uploader)
+		return nil
+	}))
+
+	root := &Root{repo: repo, blobCache: bloblru.New(blobCacheSize)}
+
+	d, err := newDir(root, func() {}, 1, 1, &data.Node{
+		Name:    "snap",
+		Type:    data.NodeTypeDir,
+		Subtree: &rootID,
+	}, "/")
+	rtest.OK(t, err)
+
+	entries, err := d.ReadDirAll(ctx)
+	rtest.OK(t, err)
+	var names []string
+	for _, entry := range entries {
+		if entry.Name == "." || entry.Name == ".." {
+			continue
+		}
+		names = append(names, entry.Name)
+	}
+	sort.Strings(names)
+	rtest.Equals(t, []string{"m", "sub", "z"}, names)
+
+	_, err = d.Lookup(ctx, "a")
+	rtest.Assert(t, errors.Is(err, syscall.ENOENT), "unordered file was exposed: %v", err)
+
+	sub, err := d.Lookup(ctx, "sub")
+	rtest.OK(t, err)
+	subEntries, err := sub.(fs.HandleReadDirAller).ReadDirAll(ctx)
+	rtest.OK(t, err)
+	var subNames []string
+	for _, entry := range subEntries {
+		if entry.Name == "." || entry.Name == ".." {
+			continue
+		}
+		subNames = append(subNames, entry.Name)
+	}
+	rtest.Equals(t, []string{"m"}, subNames)
 }
 
 var sink uint64

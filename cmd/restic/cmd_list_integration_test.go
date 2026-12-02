@@ -48,6 +48,10 @@ func parseIDsFromReader(t testing.TB, rd io.Reader) restic.IDs {
 		}
 	}
 
+	if err := sc.Err(); err != nil {
+		t.Fatalf("failed to scan list output (parsed %d IDs before error): %v", len(IDs), err)
+	}
+
 	return IDs
 }
 
@@ -71,9 +75,10 @@ func testListBlobs(t testing.TB, gopts global.Options) (blobSetFromIndex restic.
 
 		// get blobs from index
 		blobSetFromIndex = restic.NewIDSet()
-		rtest.OK(t, repo.ListBlobs(ctx, func(blob restic.PackBlob) {
+		for blob := range repo.ListBlobs() {
+			rtest.OK(t, ctx.Err())
 			blobSetFromIndex.Insert(blob.Handle().ID)
-		}))
+		}
 		return nil
 	})
 	rtest.OK(t, err)

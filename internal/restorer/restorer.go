@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 
 	"github.com/restic/restic/internal/data"
@@ -158,18 +159,34 @@ func (res *Restorer) traverseTreeInner(ctx context.Context, target, location str
 	tree, err := data.LoadTree(ctx, res.repo, treeID)
 	if err != nil {
 		debug.Log("error loading tree %v: %v", treeID, err)
+		// the expected directory content is unknown, force disable deletion
+		// to avoid removing existing files
+		res.opts.Delete = false
 		return nil, hasRestored, res.sanitizeError(location, err)
 	}
 
 	if res.opts.Delete {
 		filenames = make([]string, 0)
 	}
-	for item := range tree {
-		if item.Error != nil {
+
+	// Skip out-of-order names to prevent symlink attacks based on duplicate names.
+	for item := range data.EnforceTreeOrder(tree) {
+		if errors.Is(item.Error, data.ErrTreeNotOrdered) {
+			debug.Log("unordered node in tree %v: %v", treeID, item.Error)
+			if err := res.sanitizeError(location, item.Error); err != nil {
+				return nil, hasRestored, err
+			}
+			continue
+		} else if item.Error != nil {
 			debug.Log("error iterating tree %v: %v", treeID, item.Error)
+			// the expected directory content is incomplete, force disable deletion
+			// to avoid removing existing files
+			res.opts.Delete = false
 			return nil, hasRestored, res.sanitizeError(location, item.Error)
 		}
+
 		node := item.Node
+
 		if ctx.Err() != nil {
 			return nil, hasRestored, ctx.Err()
 		}
@@ -185,7 +202,7 @@ func (res *Restorer) traverseTreeInner(ctx context.Context, target, location str
 		nodeName := filepath.Base(filepath.Join(string(filepath.Separator), node.Name))
 		if nodeName != node.Name {
 			debug.Log("node %q has invalid name %q", node.Name, nodeName)
-			err := res.sanitizeError(location, errors.Errorf("invalid child node name %s", node.Name))
+			err := res.sanitizeError(location, errors.Errorf("invalid child node name %q", node.Name))
 			if err != nil {
 				return nil, hasRestored, err
 			}
@@ -362,7 +379,8 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 
 	idx := data.NewHardlinkIndex[string]()
 	filerestorer := newFileRestorer(dst, res.repo.LoadBlobsFromPack, res.repo.LookupBlob,
-		res.repo.Connections(), res.opts.Sparse, res.opts.Delete, res.repo.StartWarmup, res.opts.Progress)
+		res.repo.Connections(), res.opts.Sparse, res.opts.Delete, res.repo.StartWarmup, res.opts.Progress,
+		res.repo.ChunkerFactory().ZeroChunk())
 	filerestorer.Error = res.Error
 	filerestorer.Info = res.Info
 
@@ -513,7 +531,7 @@ func (res *Restorer) removeUnexpectedFiles(ctx context.Context, target, location
 		nodeLocation := filepath.Join(location, entry)
 
 		if target == nodeTarget || !fs.HasPathPrefix(target, nodeTarget) {
-			return fmt.Errorf("skipping deletion due to invalid filename: %v", entry)
+			return fmt.Errorf("skipping deletion due to invalid filename: %q", entry)
 		}
 
 		// TODO pass a proper value to the isDir parameter once this becomes relevant for the filters
@@ -541,8 +559,8 @@ func (res *Restorer) removeUnexpectedFiles(ctx context.Context, target, location
 			}
 
 			// Report paths as deleted only after successful removal
-			for i := len(filesToDelete) - 1; i >= 0; i-- {
-				res.opts.Progress.ReportDeletion(filesToDelete[i])
+			for _, f := range slices.Backward(filesToDelete) {
+				res.opts.Progress.ReportDeletion(f)
 			}
 		}
 	}
@@ -659,7 +677,7 @@ func (res *Restorer) VerifyFiles(ctx context.Context, dst string, countRestoredF
 		return err
 	})
 
-	for i := 0; i < nVerifyWorkers; i++ {
+	for range nVerifyWorkers {
 		g.Go(func() (err error) {
 			var buf []byte
 			for job := range work {
@@ -725,10 +743,10 @@ func (res *Restorer) verifyFile(ctx context.Context, target string, node *data.N
 	case err != nil:
 		return nil, buf, err
 	case !fi.Mode().IsRegular():
-		return nil, buf, errors.Errorf("Expected %s to be a regular file", target)
+		return nil, buf, errors.Errorf("Expected %q to be a regular file", target)
 	case int64(node.Size) != fi.Size():
 		if failFast {
-			return nil, buf, errors.Errorf("Invalid file size for %s: expected %d, got %d",
+			return nil, buf, errors.Errorf("Invalid file size for %q: expected %d, got %d",
 				target, node.Size, fi.Size())
 		}
 		sizeMatches = false
@@ -765,11 +783,18 @@ func (res *Restorer) verifyFile(ctx context.Context, target string, node *data.N
 		matches[i] = blobID.Equal(restic.Hash(buf))
 		if failFast && !matches[i] {
 			return nil, buf, errors.Errorf(
-				"Unexpected content in %s, starting at offset %d",
+				"Unexpected content in %q, starting at offset %d",
 				target, offset)
 		}
 		offset += int64(length)
 	}
 
-	return &fileState{matches, sizeMatches}, buf, nil
+	state := &fileState{matches, sizeMatches}
+	if state.NeedsRestore() && fs.ExtendedStat(fi).Links > 1 {
+		// createFile replaces files with multiple hard links by an empty file,
+		// so none of the existing blobs can be reused
+		state.blobMatches = make([]bool, len(node.Content))
+	}
+
+	return state, buf, nil
 }

@@ -7,11 +7,13 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
+	"iter"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/restic/restic/internal/backend"
 	"github.com/restic/restic/internal/debug"
 	"github.com/restic/restic/internal/errors"
+	"github.com/restic/restic/internal/feature"
 	"github.com/restic/restic/internal/repository/hashing"
 	"github.com/restic/restic/internal/repository/index"
 	"github.com/restic/restic/internal/repository/pack"
@@ -56,6 +58,7 @@ type ErrPackMetadata struct {
 	ID        restic.ID
 	Orphaned  bool
 	Truncated bool
+	Missing   bool
 	Err       error
 }
 
@@ -84,9 +87,13 @@ func newChecker(repo *Repository) *Checker {
 		repo: repo,
 	}
 }
-func computePackTypes(ctx context.Context, idx restic.ListBlobser) (map[restic.ID]restic.BlobType, error) {
+
+func computePackTypes(ctx context.Context, blobs iter.Seq[restic.PackBlob]) (map[restic.ID]restic.BlobType, error) {
 	packs := make(map[restic.ID]restic.BlobType)
-	err := idx.ListBlobs(ctx, func(pb restic.PackBlob) {
+	for pb := range blobs {
+		if err := ctx.Err(); err != nil {
+			return packs, err
+		}
 		packID := pb.PackID()
 		h := pb.Handle()
 		tpe, exists := packs[packID]
@@ -98,8 +105,8 @@ func computePackTypes(ctx context.Context, idx restic.ListBlobser) (map[restic.I
 			tpe = h.Type
 		}
 		packs[packID] = tpe
-	})
-	return packs, err
+	}
+	return packs, nil
 }
 
 // LoadIndex loads all index files.
@@ -151,7 +158,7 @@ func (c *Checker) LoadIndex(ctx context.Context, p restic.TerminalCounterFactory
 		return hints, append(errs, err)
 	}
 
-	packTypes, err := computePackTypes(ctx, c.repo)
+	packTypes, err := computePackTypes(ctx, c.repo.ListBlobs())
 	if err != nil {
 		return hints, append(errs, err)
 	}
@@ -187,7 +194,7 @@ func (c *Checker) Packs(ctx context.Context, errChan chan<- error) {
 	defer close(errChan)
 
 	// compute pack size using index entries
-	packs, err := pack.Size(ctx, c.repo, false)
+	packs, err := pack.Size(ctx, c.repo.ListBlobs(), false)
 	if err != nil {
 		errChan <- err
 		return
@@ -217,7 +224,7 @@ func (c *Checker) Packs(ctx context.Context, errChan chan<- error) {
 			select {
 			case <-ctx.Done():
 				return
-			case errChan <- &ErrPackMetadata{ID: id, Err: errors.New("does not exist")}:
+			case errChan <- &ErrPackMetadata{ID: id, Missing: true, Err: errors.New("does not exist")}:
 			}
 			continue
 		}
@@ -243,17 +250,40 @@ func (c *Checker) Packs(ctx context.Context, errChan chan<- error) {
 }
 
 // ReadPacks loads data from specified packs and checks the integrity.
-func (c *Checker) ReadPacks(ctx context.Context, filter func(packs map[restic.ID]int64) map[restic.ID]int64, p restic.Counter, errChan chan<- error) {
+func (c *Checker) ReadPacks(ctx context.Context, filter func(packs map[restic.ID]int64) map[restic.ID]int64, printer restic.Printer, errChan chan<- error) {
 	defer close(errChan)
 
 	// compute pack size using index entries
-	packs, err := pack.Size(ctx, c.repo, false)
+	packs, err := pack.Size(ctx, c.repo.ListBlobs(), false)
 	if err != nil {
 		errChan <- err
 		return
 	}
 	packs = filter(packs)
+
+	p := printer.NewCounter("packs")
 	p.SetMax(uint64(len(packs)))
+	defer p.Done()
+
+	packSet := restic.NewIDSet()
+	for pack := range packs {
+		packSet.Insert(pack)
+	}
+
+	if feature.Flag.Enabled(feature.S3Restore) {
+		job, err := c.repo.StartWarmup(ctx, packSet)
+		if err != nil {
+			errChan <- err
+			return
+		}
+		if job.HandleCount() != 0 {
+			printer.P("warming up %d packs from cold storage, this may take a while...", job.HandleCount())
+			if err := job.Wait(ctx); err != nil {
+				errChan <- err
+				return
+			}
+		}
+	}
 
 	g, ctx := errgroup.WithContext(ctx)
 	type checkTask struct {
@@ -266,7 +296,7 @@ func (c *Checker) ReadPacks(ctx context.Context, filter func(packs map[restic.ID
 	// as packs are streamed the concurrency is limited by IO
 	workerCount := int(c.repo.Connections())
 	// run workers
-	for i := 0; i < workerCount; i++ {
+	for range workerCount {
 		g.Go(func() error {
 			bufRd := bufio.NewReaderSize(nil, maxStreamBufferSize)
 			dec, err := zstd.NewReader(nil)
@@ -300,11 +330,6 @@ func (c *Checker) ReadPacks(ctx context.Context, filter func(packs map[restic.ID
 				}
 			}
 		})
-	}
-
-	packSet := restic.NewIDSet()
-	for pack := range packs {
-		packSet.Insert(pack)
 	}
 
 	// push packs to ch

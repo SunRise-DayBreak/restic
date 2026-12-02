@@ -30,7 +30,8 @@ section here.
 For automated backups, restic supports specifying the repository location in the
 environment variable ``RESTIC_REPOSITORY``. Restic can also read the repository
 location from a file specified via the ``--repository-file`` option or the
-environment variable ``RESTIC_REPOSITORY_FILE``.
+environment variable ``RESTIC_REPOSITORY_FILE``. The file must contain a
+repository location; empty or whitespace-only files are rejected.
 
 For automating the supply of the repository password to restic, several options
 exist:
@@ -178,13 +179,23 @@ setting the arguments passed to the default SSH command (ignored when
 
 .. note:: Please be aware that SFTP servers close connections when no data is
           received by the client. This can happen when restic is processing huge
-          amounts of unchanged data. To avoid this issue add the following lines
-          to the client's .ssh/config file:
+          amounts of unchanged data. To keep the connection alive, set the
+          ``ServerAliveInterval`` and ``ServerAliveCountMax`` SSH options using
+          restic's ``sftp.server-alive-interval`` and ``sftp.server-alive-count-max``
+          options. For example, the following sends a keepalive message every
+          60 seconds and closes the connection after 5 unanswered messages:
 
-::
+          ::
 
-    ServerAliveInterval 60
-    ServerAliveCountMax 240
+              $ restic -o sftp.server-alive-interval=60 -o sftp.server-alive-count-max=5 -r sftp:user@host:/srv/restic-repo backup ~/work
+
+          Alternatively, add the following lines to the client's ``.ssh/config``
+          file:
+
+          ::
+
+              ServerAliveInterval 60
+              ServerAliveCountMax 5
 
 
 REST Server
@@ -249,6 +260,14 @@ while creating the bucket.
     $ export AWS_ACCESS_KEY_ID=<MY_ACCESS_KEY>
     $ export AWS_SECRET_ACCESS_KEY=<MY_SECRET_ACCESS_KEY>
 
+Restic can also read credentials from an AWS shared credentials file. Set
+``AWS_SHARED_CREDENTIALS_FILE`` to its path, or use the default location at
+``~/.aws/credentials``. When running restic in a container, mount the file
+read-only and set ``AWS_SHARED_CREDENTIALS_FILE`` to the path inside the
+container. Avoid passing secret values in ``docker run -e NAME=value``
+arguments, where they can be exposed in process listings. Docker's
+``--env-file`` option also keeps the values out of command-line arguments.
+
 When using temporary credentials make sure to include the session token via
 the environment variable ``AWS_SESSION_TOKEN``.
 
@@ -281,36 +300,6 @@ after the bucket name like this:
           be converted to path-style URLs instead, for example ``s3.us-west-2.amazonaws.com/bucket_name``.
           See below for configuration options for S3-compatible storage from other providers.
 
-Minio Server
-************
-
-`Minio <https://min.io/>`__ is an Open Source Object Storage,
-written in Go and compatible with Amazon S3 API.
-
--  Download and Install `Minio Download <https://min.io/download#/linux>`__.
--  You can also refer to `Minio Docs <https://min.io/docs/minio/linux/>`__ for step by step guidance
-   on installation and getting started on Minio Client and Minio Server.
-
-You must first setup the following environment variables with the
-credentials of your Minio Server.
-
-.. code-block:: console
-
-    $ export AWS_ACCESS_KEY_ID=<YOUR-MINIO-ACCESS-KEY-ID>
-    $ export AWS_SECRET_ACCESS_KEY=<YOUR-MINIO-SECRET-ACCESS-KEY>
-
-Now you can easily initialize restic to use Minio server as a backend with
-this command.
-
-.. code-block:: console
-
-    $ restic -r s3:http://localhost:9000/restic init
-    enter password for new repository:
-    enter password again:
-    created restic repository 6ad29560f5 at s3:http://localhost:9000/restic
-    Please note that knowledge of your password is required to access
-    the repository. Losing your password means that your data is irrecoverably lost.
-
 S3-compatible storage
 *********************
 
@@ -337,6 +326,11 @@ To select between path-style and virtual-hosted access, the extended option
   ``path`` for all other endpoints
 - ``dns``: Use virtual-hosted-style bucket access
 - ``path``: Use path-style bucket access
+
+Amazon's dual-stack endpoints are used by default for AWS regions that have
+them. VPC interface and gateway endpoints do not support dual-stack, so if
+restic cannot reach your bucket from inside a VPC, pass
+``-o s3.disable-dualstack=true``.
 
 Certain S3-compatible servers do not properly implement the ``ListObjectsV2`` API,
 most notably Ceph versions before v14.2.5. On these backends, as a temporary

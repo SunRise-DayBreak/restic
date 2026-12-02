@@ -89,10 +89,19 @@ func (e *TreeError) Error() string {
 	return fmt.Sprintf("tree %v: %v", e.ID, e.Errors)
 }
 
+type SnapshotError struct {
+	ID      string
+	Message error
+}
+
+func (e *SnapshotError) Error() string {
+	return fmt.Sprintf("snapshot %v: %v", e.ID, e.Message)
+}
+
 func loadSnapshotTreeIDs(ctx context.Context, lister restic.Lister, repo restic.LoaderUnpacked) (ids restic.IDs, errs []error) {
 	err := data.ForAllSnapshots(ctx, lister, repo, nil, func(id restic.ID, sn *data.Snapshot, err error) error {
 		if err != nil {
-			errs = append(errs, err)
+			errs = append(errs, &SnapshotError{ID: id.String(), Message: err})
 			return nil
 		}
 		treeID := *sn.Tree
@@ -115,10 +124,10 @@ func (c *Checker) loadActiveTrees(ctx context.Context, snapshotFilter *data.Snap
 		return loadSnapshotTreeIDs(ctx, c.snapshots, c.repo)
 	}
 
-	err := snapshotFilter.FindAll(ctx, c.snapshots, c.repo, args, func(_ string, sn *data.Snapshot, err error) error {
+	err := snapshotFilter.FindAll(ctx, c.snapshots, c.repo, args, func(id string, sn *data.Snapshot, err error) error {
 		if err != nil {
-			errs = append(errs, err)
-			return err
+			errs = append(errs, &SnapshotError{ID: id, Message: err})
+			return nil
 		} else if sn != nil {
 			trees = append(trees, *sn.Tree)
 		}
@@ -195,12 +204,18 @@ func (c *Checker) Structure(ctx context.Context, p restic.Counter, errChan chan<
 func (c *Checker) checkTree(id restic.ID, tree data.TreeNodeIterator) (errs []error) {
 	debug.Log("checking tree %v", id)
 
-	for item := range tree {
-		if item.Error != nil {
-			errs = append(errs, &Error{TreeID: id, Err: errors.Errorf("failed to decode tree %v: %w", id, item.Error)})
+	for item := range data.EnforceTreeOrder(tree) {
+		if errors.Is(item.Error, data.ErrTreeNotOrdered) {
+			errs = append(errs, &Error{TreeID: id, Err: item.Error})
+		} else if item.Error != nil {
+			errs = append(errs, &Error{TreeID: id, Err: errors.Errorf("failed to decode tree %v: %v", id, item.Error)})
 			break
 		}
+
 		node := item.Node
+		if node == nil {
+			continue
+		}
 		switch node.Type {
 		case data.NodeTypeFile:
 			if node.Content == nil {
@@ -276,15 +291,18 @@ func (c *Checker) UnusedBlobs(ctx context.Context) (blobs restic.BlobHandles, er
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	err = c.repo.ListBlobs(ctx, func(blob restic.PackBlob) {
+	for blob := range c.repo.ListBlobs() {
+		if err := ctx.Err(); err != nil {
+			return blobs, err
+		}
 		h := blob.Handle()
 		if !c.blobRefs.M.Has(h) {
 			debug.Log("blob %v not referenced", h)
 			blobs = append(blobs, h)
 		}
-	})
+	}
 
-	return blobs, err
+	return blobs, nil
 }
 
 // ReadPacks wraps repository.ReadPacks:
@@ -292,10 +310,10 @@ func (c *Checker) UnusedBlobs(ctx context.Context) (blobs restic.BlobHandles, er
 // with an unmodified parameter list
 // Otherwise it calculates the packfiles needed, gets their sizes from the full
 // packfile set and submits them to repository.ReadPacks()
-func (c *Checker) ReadPacks(ctx context.Context, filter func(packs map[restic.ID]int64) map[restic.ID]int64, p restic.Counter, errChan chan<- error) {
+func (c *Checker) ReadPacks(ctx context.Context, filter func(packs map[restic.ID]int64) map[restic.ID]int64, printer restic.Printer, errChan chan<- error) {
 	// no snapshot filtering, pass through
 	if !c.IsFiltered() {
-		c.Checker.ReadPacks(ctx, filter, p, errChan)
+		c.Checker.ReadPacks(ctx, filter, printer, errChan)
 		return
 	}
 
@@ -314,5 +332,5 @@ func (c *Checker) ReadPacks(ctx context.Context, filter func(packs map[restic.ID
 		return filter(filteredPacks)
 	}
 
-	c.Checker.ReadPacks(ctx, packfileFilter, p, errChan)
+	c.Checker.ReadPacks(ctx, packfileFilter, printer, errChan)
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"iter"
 	"math"
 	"runtime"
 	"sync"
@@ -51,6 +52,11 @@ type Repository struct {
 	allocDec sync.Once
 	enc      *zstd.Encoder
 	dec      *zstd.Decoder
+
+	zeroChunkOnce sync.Once
+	zeroChunkID   restic.ID
+
+	blobBuffers *restic.BlobBufferPool
 }
 
 // internalRepository allows using SaveUnpacked and RemoveUnpacked with all FileTypes
@@ -160,7 +166,7 @@ func (r *Repository) PackSize() uint {
 }
 
 // UseCache replaces the backend with the wrapped cache.
-func (r *Repository) UseCache(c *cache.Cache, errorLog func(string, ...interface{})) {
+func (r *Repository) UseCache(c *cache.Cache, errorLog func(string, ...any)) {
 	if c == nil {
 		return
 	}
@@ -193,6 +199,10 @@ func (r *Repository) LoadUnpacked(ctx context.Context, t restic.FileType, id res
 	buf, err := r.LoadRaw(ctx, t, id)
 	if err != nil {
 		return nil, err
+	}
+
+	if len(buf) < crypto.CiphertextLength(0) {
+		return nil, fmt.Errorf("invalid data in %v file, too short", t)
 	}
 
 	nonce, ciphertext := buf[:r.key.NonceSize()], buf[r.key.NonceSize():]
@@ -374,10 +384,12 @@ func (r *Repository) getZstdDecoder() *zstd.Decoder {
 // is small enough, it will be packed together with other small blobs. The
 // caller must ensure that the id matches the data. Returned is the size data
 // occupies in the repo (compressed or not, including the encryption overhead).
-func (r *Repository) saveAndEncrypt(ctx context.Context, t restic.BlobType, data []byte, id restic.ID) (size int, err error) {
-	debug.Log("save id %v (%v, %d bytes)", id, t, len(data))
+// plaintext is consumed and released before this function returns.
+func (r *Repository) saveAndEncrypt(ctx context.Context, t restic.BlobType, plaintext *restic.BlobBuffer, id restic.ID) (size int, err error) {
+	debug.Log("save id %v (%v, %d bytes)", id, t, len(plaintext.Data))
 
 	uncompressedLength := 0
+	scratch := plaintext
 	if r.cfg.Version > 1 {
 		// we have a repo v2, so compression is available. if the user opts to
 		// not compress, we won't compress any data, but everything else is
@@ -385,21 +397,24 @@ func (r *Repository) saveAndEncrypt(ctx context.Context, t restic.BlobType, data
 		// uncompressedLength != 0 is used to indicate compressed data. Thus, a zero-sized blob
 		// cannot be compressed. This special case is only relevant for tests, normal operation does not
 		// generate zero-sized blobs.
-		if len(data) > 0 && (r.opts.Compression != CompressionOff || t != restic.DataBlob) {
-			uncompressedLength = len(data)
-			data = r.getZstdEncoder().EncodeAll(data, nil)
+		if len(plaintext.Data) > 0 && (r.opts.Compression != CompressionOff || t != restic.DataBlob) {
+			uncompressedLength = len(plaintext.Data)
+			scratch = r.blobBuffers.Get()
+			scratch.Data = r.getZstdEncoder().EncodeAll(plaintext.Data, scratch.Data[:0])
+			plaintext.Release()
 		}
 	}
 
+	cipherBuf := r.blobBuffers.Get()
+	defer cipherBuf.Release() // last buffer in this method such that we can use defer
 	nonce := crypto.NewRandomNonce()
-
-	ciphertext := make([]byte, 0, crypto.CiphertextLength(len(data)))
-	ciphertext = append(ciphertext, nonce...)
+	cipherBuf.Data = append(cipherBuf.Data, nonce...)
 
 	// encrypt blob
-	ciphertext = r.key.Seal(ciphertext, nonce, data, nil)
+	cipherBuf.Data = r.key.Seal(cipherBuf.Data, nonce, scratch.Data, nil)
+	scratch.Release()
 
-	if err := r.verifyCiphertext(ciphertext, uncompressedLength, id); err != nil {
+	if err := r.verifyCiphertext(cipherBuf.Data, uncompressedLength, id); err != nil {
 		//nolint:revive,staticcheck // ignore linter warnings about error message spelling
 		return 0, fmt.Errorf("Detected data corruption while saving blob %v: %w\nCorrupted blobs are either caused by hardware issues or software bugs. Please open an issue at https://github.com/restic/restic/issues/new/choose for further troubleshooting.", id, err)
 	}
@@ -416,7 +431,8 @@ func (r *Repository) saveAndEncrypt(ctx context.Context, t restic.BlobType, data
 		panic(fmt.Sprintf("invalid type: %v", t))
 	}
 
-	return pm.SaveBlob(ctx, t, id, ciphertext, uncompressedLength)
+	size, err = pm.SaveBlob(ctx, t, id, cipherBuf.Data, uncompressedLength)
+	return size, err
 }
 
 func (r *Repository) verifyCiphertext(buf []byte, uncompressedLength int, id restic.ID) error {
@@ -561,9 +577,18 @@ func (r *Repository) removeUnpacked(ctx context.Context, t restic.FileType, id r
 	return r.be.Remove(ctx, backend.Handle{Type: backend.FileType(t), Name: id.String()})
 }
 
+func (r *Repository) blobBufferCapacity() int {
+	// add 1kb to account for overhead from crypto / compression
+	return chunker.MaxSize + 1024
+}
+
 func (r *Repository) WithBlobUploader(ctx context.Context, fn func(ctx context.Context, uploader restic.BlobSaverWithAsync) error) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	buffers := restic.NewBlobBufferPool(r.blobBufferCapacity())
+	r.blobBuffers = buffers
+	defer func() { r.blobBuffers = nil }()
+
 	wg, ctx := errgroup.WithContext(ctx)
 	// pack uploader + wg.Go below + blob saver (CPU bound)
 	wg.SetLimit(2 + runtime.GOMAXPROCS(0))
@@ -614,11 +639,15 @@ type blobSaverRepo struct {
 	repo *Repository
 }
 
-func (r *blobSaverRepo) SaveBlob(ctx context.Context, t restic.BlobType, buf []byte, id restic.ID, storeDuplicate bool) (newID restic.ID, known bool, size int, err error) {
-	return r.repo.saveBlob(ctx, t, buf, id, storeDuplicate)
+func (r *blobSaverRepo) BlobBufferPool() *restic.BlobBufferPool {
+	return r.repo.blobBuffers
 }
 
-func (r *blobSaverRepo) SaveBlobAsync(ctx context.Context, t restic.BlobType, buf []byte, id restic.ID, storeDuplicate bool, cb func(newID restic.ID, known bool, size int, err error)) {
+func (r *blobSaverRepo) SaveBlob(ctx context.Context, t restic.BlobType, buf []byte, id restic.ID, storeDuplicate bool) (newID restic.ID, known bool, size int, err error) {
+	return r.repo.saveBlob(ctx, t, restic.NewBuffer(buf), id, storeDuplicate)
+}
+
+func (r *blobSaverRepo) SaveBlobAsync(ctx context.Context, t restic.BlobType, buf *restic.BlobBuffer, id restic.ID, storeDuplicate bool, cb func(newID restic.ID, known bool, size int, err error)) {
 	r.repo.saveBlobAsync(ctx, t, buf, id, storeDuplicate, cb)
 }
 
@@ -685,16 +714,10 @@ func (r *Repository) LookupBlobSize(bh restic.BlobHandle) (uint, bool) {
 	return r.idx.LookupSize(bh)
 }
 
-// ListBlobs runs fn on all blobs known to the index. When the context is cancelled,
-// the index iteration returns immediately with ctx.Err(). This blocks any modification of the index.
-func (r *Repository) ListBlobs(ctx context.Context, fn func(restic.PackBlob)) error {
-	for blob := range r.idx.Values() {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		fn(blob)
-	}
-	return nil
+// ListBlobs returns an iterator over all blobs known to the index.
+// While using the iterator, the index cannot be modified.
+func (r *Repository) ListBlobs() iter.Seq[restic.PackBlob] {
+	return index.PackBlobSeq(r.idx.Values())
 }
 
 // listPacksFromIndex returns index entries for the given packs, grouped by pack file.
@@ -803,7 +826,7 @@ func (r *Repository) createIndexFromPacks(ctx context.Context, packsize map[rest
 	// decoding the pack header is usually quite fast, thus we are primarily IO-bound
 	workerCount := int(r.Connections())
 	// run workers on ch
-	for i := 0; i < workerCount; i++ {
+	for range workerCount {
 		wg.Go(worker)
 	}
 
@@ -929,16 +952,27 @@ func (r *Repository) Init(ctx context.Context, version uint, password string, ch
 
 // init creates a new master key with the supplied password and uses it to save
 // the config into the repo.
+//
+// The config is uploaded before the key file. On a backend that rejects
+// overwriting an existing file (e.g. rest), a losing concurrent init then
+// fails at the config upload and leaves no stray key file behind.
 func (r *Repository) init(ctx context.Context, password string, cfg restic.Config) error {
-	key, err := createMasterKey(ctx, r, password)
+	masterKey := crypto.NewRandomKey()
+	// r.key must be set before SaveConfig, since saveUnpacked encrypts the
+	// config file with it.
+	r.key = masterKey
+
+	if err := restic.SaveConfig(ctx, &internalRepository{r}, cfg); err != nil {
+		return err
+	}
+	r.setConfig(cfg)
+
+	key, err := AddKey(ctx, r, password, "", "", masterKey)
 	if err != nil {
 		return err
 	}
-
-	r.key = key.master
 	r.keyID = key.ID()
-	r.setConfig(cfg)
-	return restic.SaveConfig(ctx, &internalRepository{r}, cfg)
+	return nil
 }
 
 // Key returns the current master key.
@@ -1011,9 +1045,10 @@ func (r *Repository) Close() error {
 // Also returns if the blob was already known before.
 // If the blob was not known before, it returns the number of bytes the blob
 // occupies in the repo (compressed or not, including encryption overhead).
-func (r *Repository) saveBlob(ctx context.Context, t restic.BlobType, buf []byte, id restic.ID, storeDuplicate bool) (newID restic.ID, known bool, size int, err error) {
+func (r *Repository) saveBlob(ctx context.Context, t restic.BlobType, buf *restic.BlobBuffer, id restic.ID, storeDuplicate bool) (newID restic.ID, known bool, size int, err error) {
 
-	if int64(len(buf)) > math.MaxUint32 {
+	if int64(len(buf.Data)) > math.MaxUint32 {
+		buf.Release()
 		return restic.ID{}, false, 0, fmt.Errorf("blob is larger than 4GB")
 	}
 
@@ -1022,30 +1057,33 @@ func (r *Repository) saveBlob(ctx context.Context, t restic.BlobType, buf []byte
 		// Special case the hash calculation for all zero chunks. This is especially
 		// useful for sparse files containing large all zero regions. For these we can
 		// process chunks as fast as we can read the from disk.
-		if len(buf) == chunker.MinSize && restic.ZeroPrefixLen(buf) == chunker.MinSize {
-			newID = ZeroChunk()
+		if len(buf.Data) == chunker.MinSize && restic.ZeroPrefixLen(buf.Data) == chunker.MinSize {
+			newID = r.zeroChunk()
 		} else {
-			newID = restic.Hash(buf)
+			newID = restic.Hash(buf.Data)
 		}
 	} else {
 		newID = id
 	}
 
 	// first try to add to pending blobs; if not successful, this blob is already known
-	known = !r.idx.AddPending(restic.BlobHandle{ID: newID, Type: t}, uint(len(buf)))
+	known = !r.idx.AddPending(restic.BlobHandle{ID: newID, Type: t}, uint(len(buf.Data)))
 
 	// only save when needed or explicitly told
 	if !known || storeDuplicate {
 		size, err = r.saveAndEncrypt(ctx, t, buf, newID)
+	} else {
+		buf.Release()
 	}
 
 	return newID, known, size, err
 }
 
-func (r *Repository) saveBlobAsync(ctx context.Context, t restic.BlobType, buf []byte, id restic.ID, storeDuplicate bool, cb func(newID restic.ID, known bool, size int, err error)) {
+func (r *Repository) saveBlobAsync(ctx context.Context, t restic.BlobType, buf *restic.BlobBuffer, id restic.ID, storeDuplicate bool, cb func(newID restic.ID, known bool, size int, err error)) {
 	r.mainWg.Go(func() error {
 		if ctx.Err() != nil {
 			// fail fast if the context is cancelled
+			buf.Release()
 			cb(restic.ID{}, false, 0, ctx.Err())
 			return ctx.Err()
 		}
@@ -1107,7 +1145,7 @@ func streamPack(ctx context.Context, beLoad backendLoadFn, loadBlobFn loadBlobFn
 	lastPos := blobs[0].Offset
 	const maxChunkSize = 2 * DefaultPackSize
 
-	for i := 0; i < len(blobs); i++ {
+	for i := range blobs {
 		if blobs[i].Offset < lastPos {
 			// don't wait for streamPackPart to fail
 			return errors.Errorf("overlapping blobs in pack %v", packID)
@@ -1340,13 +1378,9 @@ func (b *packBlobIterator) Next() (packBlobValue, error) {
 	return packBlobValue{entry.BlobHandle, plaintext, err}, nil
 }
 
-var zeroChunkOnce sync.Once
-var zeroChunkID restic.ID
-
-// ZeroChunk computes and returns (cached) the ID of an all-zero chunk with size chunker.MinSize
-func ZeroChunk() restic.ID {
-	zeroChunkOnce.Do(func() {
-		zeroChunkID = restic.Hash(make([]byte, chunker.MinSize))
+func (r *Repository) zeroChunk() restic.ID {
+	r.zeroChunkOnce.Do(func() {
+		r.zeroChunkID = restic.Hash(make([]byte, chunker.MinSize))
 	})
-	return zeroChunkID
+	return r.zeroChunkID
 }

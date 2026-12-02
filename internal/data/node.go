@@ -14,6 +14,7 @@ import (
 
 	"github.com/restic/restic/internal/errors"
 	"github.com/restic/restic/internal/restic"
+	"github.com/restic/restic/internal/ui"
 
 	"github.com/restic/restic/internal/debug"
 )
@@ -62,7 +63,7 @@ var genericAttributesForOS = map[GenericAttributeType]osType{}
 func storeGenericAttributeType(attributeTypes ...GenericAttributeType) {
 	for _, attributeType := range attributeTypes {
 		// Get the OS attribute type from the GenericAttributeType
-		osAttributeName := strings.Split(string(attributeType), ".")[0]
+		osAttributeName, _, _ := strings.Cut(string(attributeType), ".")
 		genericAttributesForOS[attributeType] = osType(osAttributeName)
 	}
 }
@@ -86,9 +87,9 @@ type Node struct {
 	Name       string      `json:"name"`
 	Type       NodeType    `json:"type"`
 	Mode       os.FileMode `json:"mode,omitempty"`
-	ModTime    time.Time   `json:"mtime,omitempty"`
-	AccessTime time.Time   `json:"atime,omitempty"`
-	ChangeTime time.Time   `json:"ctime,omitempty"`
+	ModTime    time.Time   `json:"mtime"`
+	AccessTime time.Time   `json:"atime"`
+	ChangeTime time.Time   `json:"ctime"`
 	UID        uint32      `json:"uid"`
 	GID        uint32      `json:"gid"`
 	User       string      `json:"user,omitempty"`
@@ -134,7 +135,7 @@ func (node Node) String() string {
 	}
 
 	return fmt.Sprintf("%s %5d %5d %6d %s %s",
-		mode|node.Mode, node.UID, node.GID, node.Size, node.ModTime, node.Name)
+		mode|node.Mode, node.UID, node.GID, node.Size, node.ModTime, ui.Quote(node.Name))
 }
 
 // GetExtendedAttribute gets the extended attribute.
@@ -400,7 +401,7 @@ func handleUnknownGenericAttributeFound(genericAttributeType GenericAttributeTyp
 			debug.Log("Ignoring a generic attribute found in the repository: %s which may not be compatible with your OS. Compatible OS: %s", genericAttributeType, os)
 		} else {
 			// If genericAttributesForOS in node.go does not know about this attribute, then the repository may have been created by a newer version which has a newer GenericAttributeType.
-			warn(fmt.Sprintf("Found an unrecognized generic attribute in the repository: %s. You may need to upgrade to latest version of restic.", genericAttributeType))
+			warn(fmt.Sprintf("Found an unrecognized generic attribute in the repository: %s. You may need to upgrade to latest version of restic.", ui.Quote(string(genericAttributeType))))
 		}
 	}
 }
@@ -468,9 +469,7 @@ func OSAttrsToGenericAttributes(attributeType reflect.Type, attributeValuePtr *r
 	attrs = make(map[GenericAttributeType]json.RawMessage)
 
 	// Iterate over the fields of the struct
-	for i := 0; i < attributeType.NumField(); i++ {
-		field := attributeType.Field(i)
-
+	for field := range attributeType.Fields() {
 		// Get the field value using reflection
 		fieldValue := attributeValue.FieldByName(field.Name)
 

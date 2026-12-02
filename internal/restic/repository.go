@@ -17,6 +17,7 @@ type Repository interface {
 	Connections() uint
 	Config() Config
 	PackSize() uint
+	ChunkerFactory() ChunkerFactory
 
 	LoadIndex(ctx context.Context, p TerminalCounterFactory) error
 
@@ -24,9 +25,9 @@ type Repository interface {
 	LookupBlobSize(bh BlobHandle) (size uint, exists bool)
 
 	NewAssociatedBlobSet() AssociatedBlobSet
-	// ListBlobs runs fn on all blobs known to the index. When the context is cancelled,
-	// the index iteration returns immediately with ctx.Err(). This blocks any modification of the index.
-	ListBlobs(ctx context.Context, fn func(PackBlob)) error
+	// ListBlobs returns an iterator over all blobs known to the index.
+	// While using the iterator, the index cannot be modified.
+	ListBlobs() iter.Seq[PackBlob]
 	// ListPackHandles returns the blob handles stored in the pack file header.
 	ListPackHandles(ctx context.Context, id ID, packSize int64) ([]BlobHandle, error)
 
@@ -107,10 +108,6 @@ type Unpacked[FT FileTypes] interface {
 	RemoverUnpacked[FT]
 }
 
-type ListBlobser interface {
-	ListBlobs(ctx context.Context, fn func(PackBlob)) error
-}
-
 type BlobLoader interface {
 	LoadBlob(context.Context, BlobHandle, []byte) ([]byte, error)
 }
@@ -130,9 +127,10 @@ type BlobSaver interface {
 }
 
 type BlobSaverAsync interface {
+	BlobBufferPool() *BlobBufferPool
 	// SaveBlobAsync saves a blob to the repository. ctx must be derived from the context created by WithBlobUploader.
-	// The callback is called asynchronously from a different goroutine.
-	SaveBlobAsync(ctx context.Context, tpe BlobType, buf []byte, id ID, storeDuplicate bool, cb func(newID ID, known bool, sizeInRepo int, err error))
+	// The callback is called asynchronously from a different goroutine. The buffer will always be released before the callback is called.
+	SaveBlobAsync(ctx context.Context, tpe BlobType, buf *BlobBuffer, id ID, storeDuplicate bool, cb func(newID ID, known bool, sizeInRepo int, err error))
 }
 
 // Loader loads a blob from a repository.
